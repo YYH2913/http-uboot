@@ -15,12 +15,12 @@ The chainloader solves three board-specific problems:
 | Feature                     | Implementation                                               |
 | --------------------------- | ------------------------------------------------------------ |
 | Stock `bootm` compatibility | A small AArch64 shim is loaded as the FIT kernel; the shim locates, copies, and starts the real `u-boot.bin` payload |
-| Multi-layout boot           | U-Boot and HTTP recovery support the `mainline`, `large`, and `qwrt` profiles |
+| Multi-layout boot           | U-Boot and HTTP recovery support the `mainline` and `large` profiles |
 | HTTP recovery               | Static address `192.168.255.1` with an integrated DHCP helper that offers `192.168.255.2` to a directly connected host |
 | Streamed firmware writes    | Targets are erased first, then the request body is written through a fixed 1 MiB buffer without retaining the complete image in RAM |
 | OpenWrt image support       | Checks USTAR headers and SBE1V1K `CONTROL` metadata, then accepts sysupgrade tar images with `kernel` and `root` members, plus profile-matched raw recovery images |
 | Chainloader self-update     | Automatically selects `rsvd_2` or `chainloader` from the detected layout; the accepted FIT is limited to 4 MiB |
-| GPT migration               | The web UI can rebuild the tail as `mainline`, `large`, or `qwrt` while preserving validated prefix partitions |
+| GPT migration               | The web UI can rebuild the tail as `mainline` or `large` while preserving validated prefix partitions |
 | Partition backup            | Downloads `boot0`, `boot1`, or any GPT partition individually, or streams all readable partitions into one tar archive |
 | Multi-rate Ethernet         | The current NSS/PPE path supports QCA8075 1G, QCA8081 2.5G, and RTL8261BE multi-rate/10G PHYs |
 | Recovery status LEDs        | Hardware PWM reports preparation, erase, write, completion, and error states |
@@ -69,7 +69,7 @@ The web archive is partition-level and does not contain the user-area GPT header
 
 Open the eMMC layout page:
 
-1. Select the layout matching your firmware. QWRT compatibility is also supported.
+1. Select the layout matching your firmware.
 
 2. Enter the exact confirmation token:
 
@@ -90,13 +90,11 @@ The preferred input is the matching device's OpenWrt sysupgrade tar. Its file na
 | Image format           | Write behavior                                               |
 | ---------------------- | ------------------------------------------------------------ |
 | OpenWrt sysupgrade tar | Parse the tar while receiving it and write only `kernel` and `root` into the current profile's targets |
-| Raw recovery image     | `mainline`/`qwrt`: first 7 MiB to `0:HLOS`, remainder to `rootfs`; `large`: first 32 MiB to `kernel`, remainder to `rootfs` |
+| Raw recovery image     | `mainline`: first 7 MiB to `0:HLOS`, remainder to `rootfs`; `large`: first 32 MiB to `kernel`, remainder to `rootfs` |
 
 The browser first posts the image length. U-Boot erases kernel, rootfs, and rootfs_data in its main loop, reports `prepared`, then accepts a second request with the exact body length. Direct uploads without matching preparation are rejected.
 
 The default firmware cap is 1 GiB and is further constrained by the live kernel/rootfs capacities. A raw image must place the rootfs at the correct 7 MiB or 32 MiB boundary; raw images cannot be reused across profiles.
-
-QWRT firmware is supported. Use an image matching the selected partition layout.
 
 ## Recovery Web Interface
 
@@ -128,10 +126,10 @@ Navigation and conflicting controls are disabled while a destructive request is 
 
 The **Firmware** page installs an OpenWrt system image into the active profile.
 
-- **Target** changes automatically between `0:HLOS + rootfs` for `mainline`/`qwrt` and `kernel + rootfs` for `large`.
+- **Target** changes automatically between `0:HLOS + rootfs` for `mainline` and `kernel + rootfs` for `large`.
 - **Choose file** accepts `.bin`, `.img`, `.itb`, or `.tar`; the browser checks the file header instead of relying only on the extension.
 - An OpenWrt sysupgrade tar must contain valid USTAR headers, a `CONTROL` member before `kernel`, and usable `kernel` and `root` members. Use an image matching the selected partition layout.
-- A raw recovery image must contain a FIT at the beginning and a SquashFS root at the profile boundary: 7 MiB for `mainline`/`qwrt`, or 32 MiB for `large`.
+- A raw recovery image must contain a FIT at the beginning and a SquashFS root at the profile boundary: 7 MiB for `mainline`, or 32 MiB for `large`.
 - The displayed size limit is derived from the live partition capacities and the default 1 GiB upload cap.
 - Pressing **Upload firmware** first submits the image length. U-Boot erases kernel, rootfs, and rootfs_data outside the POST callback. Only after the status becomes `prepared` does the browser send the image body.
 - A successful write schedules a reboot. An interrupted write has no rollback.
@@ -146,7 +144,7 @@ The **Chainloader** page updates this second-stage U-Boot installation.
 
 - It accepts the raw `sbe1v1k-chainloader.itb`, not `u-boot.bin`, an OpenWrt image, or the inspection-only HLOS wrapper.
 - The maximum accepted image is 4 MiB.
-- `mainline`/`qwrt` select `0#rsvd_2`; `large` selects `0#chainloader`.
+- `mainline` selects `0#rsvd_2`; `large` selects `0#chainloader`.
 - The complete target partition is erased before the FIT body is streamed.
 - Other GPT partitions are not modified by this page.
 - Losing power after preparation can remove the installed recovery boot path.
@@ -159,13 +157,13 @@ The padded `sbe1v1k-chainloader-partition.img` is intended for offline writes; t
 
 The **eMMC layout** page changes the supported partition profile.
 
-- **Partition profile** supports **OpenWrt mainline / factory-compatible**, **Large storage**, and **QWRT factory** compatibility.
+- **Partition profile** supports **OpenWrt mainline / factory-compatible** and **Large storage**.
 - The live table shows the target labels, start LBAs, sizes, and purpose.
 - All migration profiles use LBA `110626` as the preserved-prefix boundary.
 - The warning describes which tail definition will be replaced and which firmware must be uploaded before rebooting.
 - The action remains disabled until the exact token `SBE1V1K_REPARTITION` is entered.
 - The migration verifies fixed factory anchors, preserves and validates the running FIT, writes and verifies the new GPT, then installs the FIT in the target partition. It compares the complete FIT readback and verifies its hashes before updating and verifying `0:APPSBLENV`.
-- If the selected layout already matches, the GPT and system partitions are left unchanged, but the chainloader is still installed and readback-verified before the boot environment is updated. This applies to all three profiles.
+- If the selected layout already matches, the GPT and system partitions are left unchanged, but the chainloader is still installed and readback-verified before the boot environment is updated. This applies to all supported profiles.
 - The HTTP server remains active after migration so matching firmware can be installed before rebooting.
 
 Migration rewrites partition definitions and boot configuration. It cannot restore data that an earlier layout already overwrote.
@@ -226,9 +224,9 @@ The packaging script prints a SHA256 for every artifact and the U-Boot version e
 | Scenario                    | File or action                                               | Actual destination                                           |
 | --------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
 | First installation          | TFTP-boot `sbe1v1k-chainloader.itb` from stock U-Boot, then run a layout migration in the web UI | Migration installs the running FIT and updates `0:APPSBLENV`; do not write an HLOS slot manually |
-| HTTP second-stage update    | Upload raw `sbe1v1k-chainloader.itb` on the Chainloader page | `mainline`/`qwrt` write `rsvd_2`; `large` writes `chainloader` |
+| HTTP second-stage update    | Upload raw `sbe1v1k-chainloader.itb` on the Chainloader page | `mainline` writes `rsvd_2`; `large` writes `chainloader` |
 | HTTP OpenWrt update         | Upload the matching sysupgrade tar or a raw recovery image for the current profile | Writes the active kernel/rootfs targets and erases rootfs_data |
-| Offline second-stage repair | Write `sbe1v1k-chainloader-partition.img` with `dd`          | Write the first 4 MiB of `rsvd_2` for `mainline`/`qwrt`, or the complete `chainloader` partition for `large` |
+| Offline second-stage repair | Write `sbe1v1k-chainloader-partition.img` with `dd`          | Write the first 4 MiB of `rsvd_2` for `mainline`, or the complete `chainloader` partition for `large` |
 | Full eMMC restoration       | Use verified user-area, boot0, and boot1 images from the same device | Last resort only; normal installation does not require a full-device write |
 
 Never write `u-boot.bin` directly to eMMC. Never install the chainloader in `0:HLOS`, `0:HLOS_1`, boot0, or boot1.
@@ -243,14 +241,12 @@ All LBAs below use 512-byte sectors. HTTP recovery selects partitions by label a
 | ---------- | ---------------- | ----------------- | ------------------------------------------------- | ------------------------------------------ | ------------------- |
 | `mainline` | `0:HLOS`, 7 MiB  | `rootfs`, 122 MiB | `rootfs_data`, 512 MiB                            | `rsvd_2`, with only the first 4 MiB loaded | `/dev/mmcblk0p27`   |
 | `large`    | `kernel`, 32 MiB | `rootfs`, 1 GiB   | `rootfs_data`, all remaining space, about 6.2 GiB | `chainloader`, 4 MiB                       | `PARTLABEL=rootfs`  |
-| `qwrt`     | `0:HLOS`, 7 MiB  | `rootfs`, 122 MiB | `rootfs_data`, 512 MiB; QWRT uses the rootfs tail overlay | `rsvd_2`, with only the first 4 MiB loaded | `/dev/mmcblk0p27`   |
 
 ### Compatibility Matrix
 
 | Existing media layout                                        | Detection          | Required action                                              |
 | ------------------------------------------------------------ | ------------------ | ------------------------------------------------------------ |
 | Standard factory GPT, or an installed OpenWrt mainline layout | `mainline`         | A first installation must still run the desired profile migration. Select `mainline` to retain mainline boundaries, or `large` to convert to large storage |
-| QWRT firmware | `qwrt` | Use a matching QWRT image |
 | Installed large-storage layout                               | `large`            | Boots directly; firmware and chainloader updates select large-layout targets automatically |
 | QSDK firmware built for large storage | `large` | Use an image matching the large-storage layout |
 | Factory variants without `0:HLOS_1` | `factory` pre-migration | Back up the device and run layout migration before uploading firmware |
@@ -285,19 +281,13 @@ This profile rebuilds the factory-compatible tail and uses the otherwise empty `
 
 `0:HLOS_1`, `rootfs_1`, and `rootfs_data_1` are retained or recreated so that the mainline root remains `/dev/mmcblk0p27`. When P26 is missing, `0:HLOS_1` is populated from `0:HLOS` rather than created empty. They are not active alternate slots for the current recovery updater.
 
-### `qwrt` Profile
-
-The `qwrt` profile supports compatible QWRT firmware.
-
-The QWRT profile installs and fully readback-verifies the chainloader in `rsvd_2` before updating the matching boot configuration, including when the GPT already matches.
-
 ### Layout Detection and Migration
 
 HTTP recovery first verifies the `large` GPT geometry, then `mainline`:
 
 1. It checks fixed partition labels, start LBAs, and capacities, including the known `0:HLOS` anchor.
 2. `large` must match `chainloader`, `kernel`, `rootfs`, and `rootfs_data`; it remains the only 1 GiB rootfs profile.
-3. `mainline` must match `0:HLOS_1`, p27 `rootfs`, `rootfs_data`, and `rsvd_2`. QWRT compatibility uses the same partition geometry.
+3. `mainline` must match `0:HLOS_1`, p27 `rootfs`, `rootfs_data`, and `rsvd_2`.
 4. A match sets the profile-specific kernel, rootfs, data, chainloader, root argument, and `recovery_kernel_pad` values.
 5. If both GPT geometries fail but the fixed boot-chain anchors and `rsvd_2` match, recovery reports `factory`. It selects `rsvd_2` only for the Chainloader page and locks firmware uploads until a migration completes.
 6. If neither a profile nor the factory boot path matches, recovery reports `unknown`. Do not rely on default targets to flash firmware in that state.
@@ -329,7 +319,6 @@ Enter HTTP recovery, open Chainloader, and upload raw `sbe1v1k-chainloader.itb`:
 | ---------- | ------------------------------------------------------------ |
 | `factory`  | `0#rsvd_2`; only chainloader update, backup, and layout migration are allowed |
 | `mainline` | `0#rsvd_2`; erase the complete partition and write the FIT at its start |
-| `qwrt`    | `0#rsvd_2`; erase the complete partition and write the FIT at its start |
 | `large`    | `0#chainloader`; erase the complete partition and write the FIT |
 
 Do not upload `u-boot.bin`, `*-hlos.elf`, or OpenWrt firmware on this page. The 4 MiB `*-partition.img` is reserved for offline full-area writes.
@@ -424,7 +413,6 @@ If the installed chainloader fails before the second-stage U-Boot banner and the
 | Profile    | Label         |            Start LBA |  Byte offset | Offline write length |
 | ---------- | ------------- | -------------------: | -----------: | -------------------: |
 | `mainline` | `rsvd_2`      | 5201954 (`0x4f6022`) | `0x9ec04400` |                4 MiB |
-| `qwrt`     | `rsvd_2`      | 5201954 (`0x4f6022`) | `0x9ec04400` |                4 MiB |
 | `large`    | `chainloader` |   110626 (`0x1b022`) |  `0x3604400` |                4 MiB |
 
 After attaching eMMC to a Linux host, verify the device and live GPT:
@@ -484,7 +472,6 @@ Migration writes profile-specific stock environment values:
 | Profile    | `bootargs` root    | `boot_chainloader` read          |
 | ---------- | ------------------ | -------------------------------- |
 | `mainline` | `/dev/mmcblk0p27`  | LBA `0x4f6022`, `0x2000` sectors |
-| `qwrt`     | `/dev/mmcblk0p27`  | LBA `0x4f6022`, `0x2000` sectors |
 | `large`    | `PARTLABEL=rootfs` | LBA `0x1b022`, `0x2000` sectors  |
 
 All profiles set `do_boot=run boot_chainloader`, `do_nothing=true`, and an interruptible three-second `bootcmd`. Stock U-Boot resets `bootargs` during startup, so `bootcmd` assigns it again before every chainloader boot.
