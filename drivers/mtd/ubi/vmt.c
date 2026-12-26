@@ -35,14 +35,10 @@ void ubi_set_progress_callback(void (*cb)(struct ubi_volume *vol, int done,
 	ubi_progress_cb = cb;
 }
 
-static inline void ubi_report_progress(struct ubi_volume *vol, int done, int total)
+void ubi_report_progress(struct ubi_volume *vol, int done, int total)
 {
 	if (ubi_progress_cb)
 		ubi_progress_cb(vol, done, total);
-}
-#else
-static inline void ubi_report_progress(struct ubi_volume *vol, int done, int total)
-{
 }
 #endif
 

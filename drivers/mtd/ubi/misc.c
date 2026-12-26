@@ -77,6 +77,7 @@ int ubi_check_volume(struct ubi_device *ubi, int vol_id)
 				err = 1;
 			break;
 		}
+		ubi_report_progress(vol, i + 1, vol->used_ebs);
 	}
 
 	vfree(buf);

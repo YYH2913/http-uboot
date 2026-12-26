@@ -1250,6 +1250,7 @@ static int scan_all(struct ubi_device *ubi, struct ubi_attach_info *ai,
 		err = scan_peb(ubi, ai, pnum, NULL, NULL);
 		if (err < 0)
 			goto out_vidh;
+		ubi_report_progress(NULL, 0, 0);
 	}
 
 	ubi_msg(ubi, "scanning is finished");

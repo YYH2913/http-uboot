@@ -529,12 +529,15 @@ repeat:
 void ubi_do_worker(struct ubi_device *ubi)
 {
 	int err;
+	int done = 0;
+	int total;
 
 	if (list_empty(&ubi->works) || ubi->ro_mode ||
 	    !ubi->thread_enabled || ubi_dbg_is_bgt_disabled(ubi))
 		return;
 
 	spin_lock(&ubi->wl_lock);
+	total = ubi->works_count;
 	while (!list_empty(&ubi->works)) {
 		/*
 		 * call do_work, which executes exactly one work form the queue,
@@ -542,6 +545,10 @@ void ubi_do_worker(struct ubi_device *ubi)
 		 */
 		spin_unlock(&ubi->wl_lock);
 		err = do_work(ubi);
+		done++;
+		if (done > total)
+			total = done;
+		ubi_report_progress(NULL, done, total);
 		spin_lock(&ubi->wl_lock);
 		if (err) {
 			ubi_err(ubi, "%s: work failed with error code %d",

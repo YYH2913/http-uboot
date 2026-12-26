@@ -2520,6 +2520,17 @@ http_err(void *arg, err_t err)
 #if LWIP_HTTPD_SUPPORT_POST && LWIP_HTTPD_POST_RESPONSE_ACK
     http_post_response_notify(hs, err);
 #endif
+#if LWIP_HTTPD_SUPPORT_POST
+    if ((hs->post_content_len_left != 0)
+#if LWIP_HTTPD_POST_MANUAL_WND
+        || ((hs->no_auto_wnd != 0) && (hs->unrecved_bytes != 0))
+#endif /* LWIP_HTTPD_POST_MANUAL_WND */
+       ) {
+      /* make sure the post code knows that the connection failed */
+      http_uri_buf[0] = 0;
+      httpd_post_finished(hs, http_uri_buf, LWIP_HTTPD_URI_BUF_LEN);
+    }
+#endif /* LWIP_HTTPD_SUPPORT_POST */
     http_state_free(hs);
   }
 }

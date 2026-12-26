@@ -72,8 +72,13 @@ ulong airoha_recovery_get_lan_activity_ms(void);
 #define RECOVERY_STATIC_GATEWAY          "0.0.0.0"
 #define RECOVERY_DHCP_CLIENT_IPADDR      "192.168.255.2"
 #define RECOVERY_DHCP_BROADCAST_IPADDR   "192.168.255.255"
-#define RECOVERY_DHCP_LEASE_SECS         86400U
+#define RECOVERY_DHCP_POOL_SIZE          8
+#define RECOVERY_DHCP_LEASE_SECS         300U
+#define RECOVERY_DHCP_OFFER_TTL_MS       30000UL
+#define RECOVERY_DHCP_LEASE_TTL_MS       (RECOVERY_DHCP_LEASE_SECS * 1000UL)
+#define RECOVERY_DHCP_DECLINE_TTL_MS     300000UL
 #define RECOVERY_DHCP_MAX_MSG_LEN        1500
+#define RECOVERY_UBI_SERVICE_INTERVAL_MS 50UL
 #define RECOVERY_LED_PORTS     2
 #define RECOVERY_LED_POLL_MS   100
 #define RECOVERY_LED_PHY_POLL_MS 500
@@ -120,7 +125,7 @@ ulong airoha_recovery_get_lan_activity_ms(void);
 #define RECOVERY_GPIO44_FLASH_MODE_CFG BIT(24)
 #define RECOVERY_UBOOTENV_SIZE (1 * 1024 * 1024UL)
 #define RECOVERY_FACTORY_SIZE  (1 * 1024 * 1024UL)
-#define RECOVERY_UBI_WRITE_CHUNK (1024 * 1024U)
+#define RECOVERY_UBI_WRITE_CHUNK (256 * 1024U)
 #define RECOVERY_UBOOT_SLOT_FIT_OFFSET 0x2100U
 #define RECOVERY_UBOOT_SLOT_DEFAULT_OFS 0x600000UL
 #define RECOVERY_UBOOT_SLOT_DEFAULT_DEV "spi-nand0"
@@ -143,6 +148,7 @@ static volatile u32 prog_write_done;
 static volatile int prog_phase; /* 0 idle, 1 erase, 2 write, 3 done, -1 error */
 static unsigned long long prog_erase_volume_base;
 static unsigned long long prog_erase_volume_bytes;
+static ulong prog_last_service_ms;
 static struct recovery_status_led_ctrl *prog_status_leds;
 static bool recovery_httpd_started;
 static int recovery_ubi_attach_error;
@@ -266,15 +272,22 @@ struct recovery_status_led_ctrl {
 	bool hw_pwm;
 };
 
+struct recovery_dhcp_lease {
+	u8 chaddr[ARP_HLEN];
+	ulong granted_ms;
+	ulong ttl_ms;
+	bool in_use;
+	bool declined;
+};
+
 struct recovery_dhcp_server {
 	struct udp_pcb *pcb;
 	struct netif *netif;
 	ip4_addr_t server_ip;
-	ip4_addr_t client_ip;
+	ip4_addr_t pool_start;
 	ip4_addr_t netmask;
-	ip4_addr_t router;
 	ip4_addr_t broadcast;
-	ip4_addr_t dns;
+	struct recovery_dhcp_lease leases[RECOVERY_DHCP_POOL_SIZE];
 };
 
 static const int recovery_led_phy_addrs[RECOVERY_LED_PORTS] = { 9, 10 };
@@ -890,7 +903,8 @@ static int recovery_dhcp_get_ip4_option(const u8 *pkt, int pkt_len, u8 code,
 
 static int recovery_dhcp_put_option_head(u8 *options, int off, u8 code, u8 len)
 {
-	if (off < 0 || off + 2 + len > DHCP_OPTIONS_LEN)
+	/* Reserve 1 trailing byte for DHCP_OPTION_END. */
+	if (off < 0 || off + 2 + len + 1 > DHCP_OPTIONS_LEN)
 		return -ENOSPC;
 
 	options[off++] = code;
@@ -946,13 +960,122 @@ static void recovery_dhcp_finalize_options(struct pbuf *p, struct dhcp_msg *msg,
 	pbuf_realloc(p, sizeof(*msg) - DHCP_OPTIONS_LEN + opt_len);
 }
 
+static void recovery_dhcp_lease_ip(const struct recovery_dhcp_server *srv,
+				   int idx, ip4_addr_t *out)
+{
+	out->addr = lwip_htonl(lwip_ntohl(srv->pool_start.addr) + (u32)idx);
+}
+
+static int recovery_dhcp_find_pool_index(const struct recovery_dhcp_server *srv,
+					 const ip4_addr_t *addr)
+{
+	u32 base = lwip_ntohl(srv->pool_start.addr);
+	u32 val = lwip_ntohl(addr->addr);
+
+	if (val < base || val >= base + RECOVERY_DHCP_POOL_SIZE)
+		return -1;
+
+	return (int)(val - base);
+}
+
+static bool recovery_dhcp_in_subnet(const struct recovery_dhcp_server *srv,
+				    const ip4_addr_t *addr)
+{
+	if (ip4_addr_isany(&srv->netmask))
+		return true;
+
+	return (addr->addr & srv->netmask.addr) ==
+	       (srv->server_ip.addr & srv->netmask.addr);
+}
+
+static void recovery_dhcp_expire_leases(struct recovery_dhcp_server *srv)
+{
+	int i;
+
+	for (i = 0; i < RECOVERY_DHCP_POOL_SIZE; i++) {
+		struct recovery_dhcp_lease *lease = &srv->leases[i];
+
+		if (lease->in_use && get_timer(lease->granted_ms) >= lease->ttl_ms)
+			memset(lease, 0, sizeof(*lease));
+	}
+}
+
+static int recovery_dhcp_alloc_offer(struct recovery_dhcp_server *srv,
+				     const u8 chaddr[ARP_HLEN],
+				     bool has_requested_ip,
+				     const ip4_addr_t *requested_ip,
+				     ip4_addr_t *out_ip)
+{
+	int i, free_idx = -1, oldest_idx = -1;
+	ulong oldest_age = 0;
+
+	recovery_dhcp_expire_leases(srv);
+
+	for (i = 0; i < RECOVERY_DHCP_POOL_SIZE; i++) {
+		struct recovery_dhcp_lease *lease = &srv->leases[i];
+
+		if (lease->in_use && !lease->declined &&
+		    !memcmp(lease->chaddr, chaddr, ARP_HLEN)) {
+			lease->granted_ms = get_timer(0);
+			if (lease->ttl_ms < RECOVERY_DHCP_OFFER_TTL_MS)
+				lease->ttl_ms = RECOVERY_DHCP_OFFER_TTL_MS;
+			recovery_dhcp_lease_ip(srv, i, out_ip);
+			return 0;
+		}
+	}
+
+	if (has_requested_ip) {
+		int req_idx = recovery_dhcp_find_pool_index(srv, requested_ip);
+
+		if (req_idx >= 0 && !srv->leases[req_idx].in_use) {
+			free_idx = req_idx;
+		}
+	}
+
+	if (free_idx < 0) {
+		for (i = 0; i < RECOVERY_DHCP_POOL_SIZE; i++) {
+			struct recovery_dhcp_lease *lease = &srv->leases[i];
+
+			if (!lease->in_use) {
+				free_idx = i;
+				break;
+			}
+			if (!lease->declined) {
+				ulong age = get_timer(lease->granted_ms);
+
+				if (oldest_idx < 0 || age >= oldest_age) {
+					oldest_idx = i;
+					oldest_age = age;
+				}
+			}
+		}
+	}
+
+	if (free_idx < 0)
+		free_idx = oldest_idx;
+	if (free_idx < 0)
+		return -ENOSPC;
+
+	memcpy(srv->leases[free_idx].chaddr, chaddr, ARP_HLEN);
+	srv->leases[free_idx].granted_ms = get_timer(0);
+	srv->leases[free_idx].ttl_ms = RECOVERY_DHCP_OFFER_TTL_MS;
+	srv->leases[free_idx].in_use = true;
+	srv->leases[free_idx].declined = false;
+	recovery_dhcp_lease_ip(srv, free_idx, out_ip);
+	return 0;
+}
+
 static enum recovery_dhcp_request_verdict
 recovery_dhcp_classify_request(struct recovery_dhcp_server *srv,
 			       const struct dhcp_msg *req,
-			       const u8 *pkt, int pkt_len)
+			       const u8 *pkt, int pkt_len,
+			       ip4_addr_t *assigned_ip)
 {
-	ip4_addr_t option_ip, ciaddr;
-	bool has_server_id, has_requested_ip;
+	ip4_addr_t option_ip, ciaddr, target_ip;
+	bool has_server_id, has_requested_ip, has_ciaddr;
+	int idx, i;
+
+	recovery_dhcp_expire_leases(srv);
 
 	has_server_id = !recovery_dhcp_get_ip4_option(pkt, pkt_len,
 						      DHCP_OPTION_SERVER_ID,
@@ -965,28 +1088,51 @@ recovery_dhcp_classify_request(struct recovery_dhcp_server *srv,
 	has_requested_ip = !recovery_dhcp_get_ip4_option(pkt, pkt_len,
 							 DHCP_OPTION_REQUESTED_IP,
 							 &option_ip);
-	if (has_requested_ip) {
-		return ip4_addr_eq(&option_ip, &srv->client_ip) ?
-			RECOVERY_DHCP_REQUEST_ACK :
-			RECOVERY_DHCP_REQUEST_NAK;
-	}
-
 	ciaddr.addr = req->ciaddr.addr;
-	if (!ip4_addr_isany(&ciaddr)) {
-		return ip4_addr_eq(&ciaddr, &srv->client_ip) ?
-			RECOVERY_DHCP_REQUEST_ACK :
-			RECOVERY_DHCP_REQUEST_NAK;
+	has_ciaddr = !ip4_addr_isany(&ciaddr);
+
+	if (!has_requested_ip && !has_ciaddr)
+		return RECOVERY_DHCP_REQUEST_IGNORE;
+
+	target_ip = has_requested_ip ? option_ip : ciaddr;
+	if (!recovery_dhcp_in_subnet(srv, &target_ip))
+		return RECOVERY_DHCP_REQUEST_NAK;
+
+	idx = recovery_dhcp_find_pool_index(srv, &target_ip);
+	if (idx < 0)
+		return RECOVERY_DHCP_REQUEST_NAK;
+
+	if (srv->leases[idx].in_use) {
+		if (srv->leases[idx].declined ||
+		    memcmp(srv->leases[idx].chaddr, req->chaddr, ARP_HLEN))
+			return RECOVERY_DHCP_REQUEST_NAK;
 	}
 
+	for (i = 0; i < RECOVERY_DHCP_POOL_SIZE; i++) {
+		if (i != idx && srv->leases[i].in_use &&
+		    !srv->leases[i].declined &&
+		    !memcmp(srv->leases[i].chaddr, req->chaddr, ARP_HLEN))
+			memset(&srv->leases[i], 0, sizeof(srv->leases[i]));
+	}
+
+	memcpy(srv->leases[idx].chaddr, req->chaddr, ARP_HLEN);
+	srv->leases[idx].granted_ms = get_timer(0);
+	srv->leases[idx].ttl_ms = RECOVERY_DHCP_LEASE_TTL_MS;
+	srv->leases[idx].in_use = true;
+	srv->leases[idx].declined = false;
+	*assigned_ip = target_ip;
 	return RECOVERY_DHCP_REQUEST_ACK;
 }
 
 static int recovery_dhcp_send_reply(struct recovery_dhcp_server *srv,
 				    const struct dhcp_msg *req,
-				    u8 message_type)
+				    u8 message_type,
+				    const ip4_addr_t *yiaddr,
+				    bool is_inform)
 {
 	struct pbuf *p;
 	struct dhcp_msg *reply;
+	ip4_addr_t ciaddr;
 	ip_addr_t src_addr;
 	ip_addr_t reply_addr;
 	int opt_len;
@@ -1002,12 +1148,14 @@ static int recovery_dhcp_send_reply(struct recovery_dhcp_server *srv,
 	reply->op = DHCP_BOOTREPLY;
 	reply->htype = req->htype;
 	reply->hlen = req->hlen;
-	reply->hops = req->hops;
+	reply->hops = 0;
 	reply->xid = req->xid;
-	reply->secs = req->secs;
-	reply->flags = req->flags | lwip_htons(0x8000);
-	if (message_type != DHCP_NAK)
-		reply->yiaddr.addr = srv->client_ip.addr;
+	reply->secs = 0;
+	reply->flags = req->flags;
+	if (message_type == DHCP_ACK)
+		reply->ciaddr = req->ciaddr;
+	if (message_type != DHCP_NAK && yiaddr)
+		reply->yiaddr.addr = yiaddr->addr;
 	reply->siaddr.addr = 0;
 	reply->giaddr = req->giaddr;
 	memcpy(reply->chaddr, req->chaddr, DHCP_CHADDR_LEN);
@@ -1021,12 +1169,17 @@ static int recovery_dhcp_send_reply(struct recovery_dhcp_server *srv,
 					       DHCP_OPTION_SERVER_ID,
 					       &srv->server_ip);
 	if (message_type != DHCP_NAK) {
-		opt_len = recovery_dhcp_put_u32_option(reply->options, opt_len,
-						       DHCP_OPTION_LEASE_TIME,
-						       RECOVERY_DHCP_LEASE_SECS);
+		if (!is_inform)
+			opt_len = recovery_dhcp_put_u32_option(reply->options,
+							       opt_len,
+							       DHCP_OPTION_LEASE_TIME,
+							       RECOVERY_DHCP_LEASE_SECS);
 		opt_len = recovery_dhcp_put_ip4_option(reply->options, opt_len,
 						       DHCP_OPTION_SUBNET_MASK,
 						       &srv->netmask);
+		opt_len = recovery_dhcp_put_ip4_option(reply->options, opt_len,
+						       DHCP_OPTION_BROADCAST,
+						       &srv->broadcast);
 	}
 	if (opt_len < 0) {
 		pbuf_free(p);
@@ -1035,7 +1188,12 @@ static int recovery_dhcp_send_reply(struct recovery_dhcp_server *srv,
 
 	recovery_dhcp_finalize_options(p, reply, opt_len);
 
-	reply_addr = *IP_ADDR_BROADCAST;
+	ciaddr.addr = req->ciaddr.addr;
+	if (message_type == DHCP_NAK || ip4_addr_isany(&ciaddr) ||
+	    (req->flags & PP_HTONS(0x8000)))
+		reply_addr = *IP_ADDR_BROADCAST;
+	else
+		ip_addr_copy_from_ip4(reply_addr, ciaddr);
 
 	ip_addr_copy_from_ip4(src_addr, srv->server_ip);
 	err = udp_sendto_if_src(srv->pcb, p, &reply_addr,
@@ -1051,9 +1209,11 @@ static void recovery_dhcp_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
 {
 	struct recovery_dhcp_server *srv = arg;
 	const struct dhcp_msg *req;
+	ip4_addr_t assigned_ip, option_ip, ciaddr;
+	bool has_requested_ip, has_server_id;
 	u8 pkt[RECOVERY_DHCP_MAX_MSG_LEN];
 	u8 message_type;
-	int copy_len, pkt_len;
+	int copy_len, pkt_len, idx;
 
 	(void)pcb;
 	(void)addr;
@@ -1076,6 +1236,7 @@ static void recovery_dhcp_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
 	if (req->op != DHCP_BOOTREQUEST ||
 	    req->htype != LWIP_IANA_HWTYPE_ETHERNET ||
 	    req->hlen != ARP_HLEN ||
+	    req->giaddr.addr != 0 ||
 	    req->cookie != PP_HTONL(DHCP_MAGIC_COOKIE))
 		goto out;
 
@@ -1085,19 +1246,73 @@ static void recovery_dhcp_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
 
 	switch (message_type) {
 	case DHCP_DISCOVER:
-		recovery_dhcp_send_reply(srv, req, DHCP_OFFER);
+		has_requested_ip = !recovery_dhcp_get_ip4_option(pkt, pkt_len,
+								 DHCP_OPTION_REQUESTED_IP,
+								 &option_ip);
+		if (!recovery_dhcp_alloc_offer(srv, req->chaddr,
+					       has_requested_ip, &option_ip,
+					       &assigned_ip))
+			recovery_dhcp_send_reply(srv, req, DHCP_OFFER,
+						 &assigned_ip, false);
 		break;
 	case DHCP_REQUEST:
-		switch (recovery_dhcp_classify_request(srv, req, pkt, pkt_len)) {
+		switch (recovery_dhcp_classify_request(srv, req, pkt, pkt_len,
+						       &assigned_ip)) {
 		case RECOVERY_DHCP_REQUEST_ACK:
-			recovery_dhcp_send_reply(srv, req, DHCP_ACK);
+			recovery_dhcp_send_reply(srv, req, DHCP_ACK,
+						 &assigned_ip, false);
 			break;
 		case RECOVERY_DHCP_REQUEST_NAK:
-			recovery_dhcp_send_reply(srv, req, DHCP_NAK);
+			recovery_dhcp_send_reply(srv, req, DHCP_NAK, NULL,
+						 false);
 			break;
 		default:
 			break;
 		}
+		break;
+	case DHCP_DECLINE:
+		has_server_id = !recovery_dhcp_get_ip4_option(pkt, pkt_len,
+							      DHCP_OPTION_SERVER_ID,
+							      &option_ip);
+		if (has_server_id && !ip4_addr_eq(&option_ip, &srv->server_ip))
+			break;
+		if (!recovery_dhcp_get_ip4_option(pkt, pkt_len,
+						  DHCP_OPTION_REQUESTED_IP,
+						  &option_ip)) {
+			idx = recovery_dhcp_find_pool_index(srv, &option_ip);
+			if (idx >= 0 &&
+			    (!srv->leases[idx].in_use ||
+			     !memcmp(srv->leases[idx].chaddr, req->chaddr,
+				     ARP_HLEN))) {
+				memset(&srv->leases[idx], 0,
+				       sizeof(srv->leases[idx]));
+				srv->leases[idx].in_use = true;
+				srv->leases[idx].declined = true;
+				srv->leases[idx].granted_ms = get_timer(0);
+				srv->leases[idx].ttl_ms =
+					RECOVERY_DHCP_DECLINE_TTL_MS;
+			}
+		}
+		break;
+	case DHCP_RELEASE:
+		has_server_id = !recovery_dhcp_get_ip4_option(pkt, pkt_len,
+							      DHCP_OPTION_SERVER_ID,
+							      &option_ip);
+		if (has_server_id && !ip4_addr_eq(&option_ip, &srv->server_ip))
+			break;
+		ciaddr.addr = req->ciaddr.addr;
+		idx = recovery_dhcp_find_pool_index(srv, &ciaddr);
+		if (idx >= 0 && srv->leases[idx].in_use &&
+		    !srv->leases[idx].declined &&
+		    !memcmp(srv->leases[idx].chaddr, req->chaddr, ARP_HLEN))
+			memset(&srv->leases[idx], 0, sizeof(srv->leases[idx]));
+		break;
+	case DHCP_INFORM:
+		ciaddr.addr = req->ciaddr.addr;
+		if (!ip4_addr_isany(&ciaddr) &&
+		    recovery_dhcp_in_subnet(srv, &ciaddr))
+			recovery_dhcp_send_reply(srv, req, DHCP_ACK, NULL,
+						 true);
 		break;
 	default:
 		break;
@@ -1111,10 +1326,11 @@ static int recovery_dhcp_server_init(struct recovery_dhcp_server *srv,
 				     struct netif *netif)
 {
 	char server_ip[IP4ADDR_STRLEN_MAX];
-	char client_ip[IP4ADDR_STRLEN_MAX];
+	char pool_start[IP4ADDR_STRLEN_MAX];
+	char pool_end[IP4ADDR_STRLEN_MAX];
 	char netmask[IP4ADDR_STRLEN_MAX];
-	char router[IP4ADDR_STRLEN_MAX];
 	char broadcast[IP4ADDR_STRLEN_MAX];
+	ip4_addr_t end_ip;
 	err_t err;
 
 	memset(srv, 0, sizeof(*srv));
@@ -1122,13 +1338,8 @@ static int recovery_dhcp_server_init(struct recovery_dhcp_server *srv,
 	srv->netif = netif;
 	ip4_addr_copy(srv->server_ip, *netif_ip4_addr(netif));
 	ip4_addr_copy(srv->netmask, *netif_ip4_netmask(netif));
-	ip4_addr_copy(srv->router, *netif_ip4_gw(netif));
-	ip4_addr_copy(srv->dns, *netif_ip4_addr(netif));
 
-	if (ip4_addr_isany(&srv->router))
-		ip4_addr_copy(srv->router, srv->server_ip);
-
-	if (!ip4addr_aton(RECOVERY_DHCP_CLIENT_IPADDR, &srv->client_ip))
+	if (!ip4addr_aton(RECOVERY_DHCP_CLIENT_IPADDR, &srv->pool_start))
 		return -EINVAL;
 
 	if (ip4_addr_isany(&srv->netmask)) {
@@ -1155,13 +1366,14 @@ static int recovery_dhcp_server_init(struct recovery_dhcp_server *srv,
 	udp_bind_netif(srv->pcb, netif);
 	udp_recv(srv->pcb, recovery_dhcp_recv, srv);
 
-	printf("DHCP recovery server: %s/67 -> offer %s mask %s gw %s bcast %s\n",
+	recovery_dhcp_lease_ip(srv, RECOVERY_DHCP_POOL_SIZE - 1, &end_ip);
+	printf("DHCP recovery server: %s/67 -> pool %s..%s mask %s bcast %s lease %us\n",
 	       ip4addr_ntoa_r(&srv->server_ip, server_ip, sizeof(server_ip)),
-	       ip4addr_ntoa_r(&srv->client_ip, client_ip, sizeof(client_ip)),
+	       ip4addr_ntoa_r(&srv->pool_start, pool_start, sizeof(pool_start)),
+	       ip4addr_ntoa_r(&end_ip, pool_end, sizeof(pool_end)),
 	       ip4addr_ntoa_r(&srv->netmask, netmask, sizeof(netmask)),
-	       ip4addr_ntoa_r(&srv->router, router, sizeof(router)),
-	       ip4addr_ntoa_r(&srv->broadcast, broadcast,
-			      sizeof(broadcast)));
+	       ip4addr_ntoa_r(&srv->broadcast, broadcast, sizeof(broadcast)),
+	       RECOVERY_DHCP_LEASE_SECS);
 
 	return 0;
 }
@@ -1788,6 +2000,28 @@ static int recovery_mtd_verify_write(struct mtd_info *mtd, loff_t addr,
 	return 0;
 }
 
+static void recovery_ubi_service_throttled(void)
+{
+	ulong now = get_timer(0);
+
+	if (!prog_status_leds)
+		return;
+	if (prog_last_service_ms &&
+	    now - prog_last_service_ms < RECOVERY_UBI_SERVICE_INTERVAL_MS)
+		return;
+	prog_last_service_ms = now;
+	recovery_service_runtime(prog_status_leds);
+}
+
+static void recovery_ubi_service_only(struct ubi_volume *vol, int done,
+				      int total)
+{
+	(void)vol;
+	(void)done;
+	(void)total;
+	recovery_ubi_service_throttled();
+}
+
 static void recovery_ubi_progress(struct ubi_volume *vol, int done, int total)
 {
 	unsigned long long bytes_done = prog_erase_volume_base;
@@ -1801,11 +2035,11 @@ static void recovery_ubi_progress(struct ubi_volume *vol, int done, int total)
 	if (bytes_done > prog_erase_total)
 		bytes_done = prog_erase_total;
 
-	prog_erase_done = bytes_done;
+	if (bytes_done > prog_erase_done)
+		prog_erase_done = bytes_done;
 	prog_done = prog_erase_done + prog_write_done;
 
-	if (prog_status_leds)
-		recovery_service_runtime(prog_status_leds);
+	recovery_ubi_service_throttled();
 }
 
 static int recovery_erase_mtd_region(struct mtd_info *mtd, loff_t ofs,
@@ -1986,49 +2220,6 @@ static bool recovery_preserve_ubi_volume(const char *name)
 	return false;
 }
 
-static unsigned long long
-recovery_calc_rebuild_ubi_limit(struct recovery_target *target)
-{
-#if IS_ENABLED(CONFIG_CMD_UBI) && IS_ENABLED(CONFIG_MTD_UBI)
-	struct ubi_device *ubi;
-	unsigned long long limit;
-	int i;
-
-	if (target->backend != RECOVERY_BACKEND_UBI)
-		return target->limit;
-
-	if (target->ubi_needs_format)
-		return target->limit;
-
-	if (recovery_select_ubi(target->ubi_part))
-		return target->limit;
-
-	ubi = ubi_get_device(0);
-	if (!ubi)
-		return target->limit;
-
-	limit = (unsigned long long)ubi->avail_pebs *
-		(unsigned long long)ubi->leb_size;
-
-	for (i = 0; i < ubi->vtbl_slots; i++) {
-		struct ubi_volume *vol = ubi->volumes[i];
-
-		if (!vol || vol->vol_id >= UBI_INTERNAL_VOL_START)
-			continue;
-		if (recovery_preserve_ubi_volume(vol->name))
-			continue;
-
-		limit += (unsigned long long)vol->reserved_pebs *
-			 (unsigned long long)vol->usable_leb_size;
-	}
-
-	ubi_put_device(ubi);
-	return limit;
-#else
-	return target->limit;
-#endif
-}
-
 static int recovery_create_ubi_volume(const char *name, size_t size, int vol_type)
 {
 #if IS_ENABLED(CONFIG_CMD_UBI) && IS_ENABLED(CONFIG_MTD_UBI)
@@ -2146,7 +2337,8 @@ static int recovery_prepare_ubi_target(struct recovery_target *target,
 	prog_phase = 1;
 	prog_done = 0;
 	prog_erase_done = 0;
-	prog_erase_total = erase_len;
+	/* First half tracks MTD erase; second half tracks UBI attach/format. */
+	prog_erase_total = erase_len * 2;
 	prog_write_done = 0;
 	prog_write_total = image_size;
 	prog_total = prog_erase_total + prog_write_total;
@@ -2159,9 +2351,19 @@ static int recovery_prepare_ubi_target(struct recovery_target *target,
 		return ret;
 
 	recovery_ubi_attach_error = 0;
+	prog_erase_volume_base = erase_len;
+	prog_erase_volume_bytes = erase_len;
+	prog_last_service_ms = 0;
+	prog_status_leds = status_leds;
+	ubi_set_progress_callback(recovery_ubi_progress);
 	ret = recovery_select_ubi(target->ubi_part);
+	ubi_set_progress_callback(NULL);
+	prog_status_leds = NULL;
 	if (ret)
 		return ret;
+
+	recovery_update_erase_progress(prog_erase_total);
+	recovery_service_runtime(status_leds);
 
 	ubi = ubi_get_device(0);
 	if (ubi) {
@@ -2406,16 +2608,21 @@ static int recovery_write_ubi_target(struct recovery_target *target,
 		recovery_service_runtime(status_leds);
 	}
 
+	prog_last_service_ms = 0;
+	prog_status_leds = status_leds;
+	ubi_set_progress_callback(recovery_ubi_service_only);
 	ret = ubi_check_volume(ubi, vol->vol_id);
-	if (ret < 0) {
-		ret = -ret;
+	ubi_set_progress_callback(NULL);
+	prog_status_leds = NULL;
+	if (ret < 0)
 		goto out_close;
-	}
 
 	if (ret) {
 		ubi_warn(ubi, "volume %d on UBI device %d is corrupt",
 			 vol->vol_id, ubi->ubi_num);
 		vol->corrupted = 1;
+		ret = -EBADMSG;
+		goto out_close;
 	}
 
 	vol->checked = 1;
@@ -2517,25 +2724,90 @@ static int recovery_create_ubi_target(struct recovery_target *target,
 #endif
 }
 
+static unsigned long long
+recovery_calc_ubi_mtd_cap(const struct mtd_info *mtd)
+{
+	unsigned long long usable, reserve;
+	unsigned int peb_size, leb_size;
+	unsigned long long total_pebs, overhead_pebs;
+
+	if (!mtd || !mtd->size || !mtd->erasesize)
+		return 0;
+
+	peb_size = mtd->erasesize;
+	leb_size = mtd->writesize && peb_size > 2 * mtd->writesize ?
+		   peb_size - 2 * mtd->writesize : peb_size;
+	total_pebs = mtd->size / peb_size;
+	/* Conservative reserve: ~5% bad-block/WL + 4 internal PEBs + aux vols. */
+	overhead_pebs = (total_pebs / 20) + 8;
+	if (total_pebs <= overhead_pebs)
+		return 0;
+
+	usable = (total_pebs - overhead_pebs) * (unsigned long long)leb_size;
+	reserve = 2ULL * RECOVERY_UBOOTENV_SIZE + RECOVERY_FACTORY_SIZE;
+	if (usable <= reserve)
+		return 0;
+
+	return usable - reserve;
+}
+
+static int recovery_resolve_firmware_rebuild_target(struct recovery_target *target)
+{
+	const char *name = env_get(recovery_target_env(TARGET_FIRMWARE));
+	const char *raw = env_get(recovery_raw_env(TARGET_FIRMWARE));
+	const char *part = recovery_ubi_part(TARGET_FIRMWARE);
+	struct mtd_info *mtd;
+
+	if ((raw && *raw) || !part || !*part)
+		return recovery_resolve_target(TARGET_FIRMWARE, target);
+
+	mtd_probe_devices();
+	if (!name)
+		name = recovery_default_target(TARGET_FIRMWARE);
+	mtd = get_mtd_device_nm(name);
+	if (!IS_ERR_OR_NULL(mtd)) {
+		put_mtd_device(mtd);
+		return recovery_resolve_target(TARGET_FIRMWARE, target);
+	}
+
+	mtd = get_mtd_device_nm(part);
+	if (IS_ERR_OR_NULL(mtd))
+		return recovery_resolve_target(TARGET_FIRMWARE, target);
+
+	memset(target, 0, sizeof(*target));
+	target->backend = RECOVERY_BACKEND_UBI;
+	target->name = name;
+	target->ubi_part = part;
+	target->mtd = mtd;
+	target->cur_size = 0;
+	target->limit = recovery_calc_ubi_mtd_cap(mtd);
+	target->ubi_needs_format = true;
+	return 0;
+}
+
 /* Determine maximum payload size based on selected target and DTS-defined MTD
- * layout. Returns 0 on error. */
+ * layout without attaching or formatting UBI inside httpd_post_begin().
+ * Returns 0 on error.
+ */
 static unsigned long recovery_calc_target_max(enum upload_target tgt,
 					      loff_t *p_ofs)
 {
 	struct recovery_target target;
 	unsigned long limit = 0;
 	unsigned long long effective_limit;
+	int ret;
 
-	if (recovery_resolve_target(tgt, &target))
+	if (tgt == TARGET_FIRMWARE)
+		ret = recovery_resolve_firmware_rebuild_target(&target);
+	else
+		ret = recovery_resolve_target(tgt, &target);
+	if (ret)
 		return 0;
 
 	if (p_ofs)
 		*p_ofs = target.ofs;
 
 	effective_limit = target.limit;
-	if (tgt == TARGET_FIRMWARE)
-		effective_limit = recovery_calc_rebuild_ubi_limit(&target);
-
 	limit = (effective_limit > ULONG_MAX) ? ULONG_MAX :
 		(unsigned long)effective_limit;
 	recovery_release_target(&target);
@@ -2897,6 +3169,8 @@ static int flash_image(struct recovery_status_led_ctrl *status_leds)
 	u32 image_size = recv_off;
 	int ret;
 
+	/* Keep recovery marked busy before releasing post_ok. */
+	prog_phase = 1;
 	post_ok = 0;
 
 	if (!image_size) {
@@ -2913,7 +3187,10 @@ static int flash_image(struct recovery_status_led_ctrl *status_leds)
 		}
 	}
 
-	ret = recovery_resolve_target(current_target, &target);
+	if (current_target == TARGET_FIRMWARE)
+		ret = recovery_resolve_firmware_rebuild_target(&target);
+	else
+		ret = recovery_resolve_target(current_target, &target);
 	if (ret) {
 		printf("No flash target found for upload type %d\n", current_target);
 		prog_phase = -1;
@@ -2922,6 +3199,8 @@ static int flash_image(struct recovery_status_led_ctrl *status_leds)
 
 	if (current_target == TARGET_FIRMWARE &&
 	    target.backend == RECOVERY_BACKEND_UBI) {
+		unsigned long long cap = target.limit;
+
 		ret = recovery_force_ubi_rebuild(&target);
 		if (ret) {
 			printf("Failed to select UBI %s rebuild target: %d\n",
@@ -2930,11 +3209,9 @@ static int flash_image(struct recovery_status_led_ctrl *status_leds)
 			prog_phase = -1;
 			return ret;
 		}
+		if (cap && cap < target.limit)
+			target.limit = cap;
 	}
-
-	if (current_target == TARGET_FIRMWARE &&
-	    target.backend == RECOVERY_BACKEND_UBI)
-		target.limit = recovery_calc_rebuild_ubi_limit(&target);
 
 	if (image_size > target.limit) {
 		printf("Image size %u exceeds target size %llu\n",
@@ -3029,10 +3306,20 @@ static int flash_image(struct recovery_status_led_ctrl *status_leds)
 
 		prog_write_done = image_size;
 		prog_done = prog_erase_total + image_size;
+		recovery_service_runtime(status_leds);
+		if (current_target == TARGET_FIRMWARE) {
+			ret = xr1710g_sync_factory_part(target.ubi_part);
+			recovery_service_runtime(status_leds);
+			if (ret) {
+				printf("Failed to sync factory partition on '%s': %d\n",
+				       target.ubi_part, ret);
+				recovery_release_target(&target);
+				prog_phase = -1;
+				return ret;
+			}
+		}
 		recovery_release_target(&target);
 		prog_phase = 3;
-		if (current_target == TARGET_FIRMWARE)
-			xr1710g_sync_factory_part(target.ubi_part);
 		return 0;
 	}
 
@@ -3178,9 +3465,9 @@ int run_http_recovery(void)
 			recovery_status_led_poll(&status_leds);
 		recovery_led_poll(&leds);
 		if (flash_request) {
-			flash_request = 0;
 			printf("Upload done, flashing...\n");
 			rc = flash_image(&status_leds);
+			flash_request = 0;
 			if (!rc) {
 				printf("Flashing complete. Rebooting in %dms...\n",
 				       REBOOT_DELAY_MS);
@@ -3198,8 +3485,8 @@ int run_http_recovery(void)
 
 	net_lwip_set_recovery_poll_hook(NULL, NULL);
 	recovery_cancel_timeouts();
-	recovery_dhcp_server_stop(&dhcp);
 	net_lwip_set_recovery_dhcp_hook(NULL, NULL);
+	recovery_dhcp_server_stop(&dhcp);
 	recovery_lwip_cleanup(netif);
 	net_lwip_remove_netif(netif);
 	net_lwip_eth_stop();

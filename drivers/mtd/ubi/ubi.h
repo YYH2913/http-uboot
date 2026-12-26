@@ -814,6 +814,12 @@ void ubi_free_volume(struct ubi_device *ubi, struct ubi_volume *vol);
 #ifdef __UBOOT__
 void ubi_set_progress_callback(void (*cb)(struct ubi_volume *vol, int done,
 					      int total));
+void ubi_report_progress(struct ubi_volume *vol, int done, int total);
+#else
+static inline void ubi_report_progress(struct ubi_volume *vol, int done,
+				       int total)
+{
+}
 #endif
 
 /* upd.c */

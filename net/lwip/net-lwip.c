@@ -15,6 +15,7 @@
 #include <lwip/netif.h>
 #include <lwip/pbuf.h>
 #include <lwip/etharp.h>
+#include <lwip/inet_chksum.h>
 #include <lwip/init.h>
 #include <lwip/prot/ip.h>
 #include <lwip/prot/ip4.h>
@@ -79,7 +80,8 @@ static void net_lwip_run_recovery_poll_hook(void)
 #endif
 
 #if defined(CONFIG_HTTPD_RECOVERY)
-static bool net_lwip_dispatch_recovery_dhcp(const uchar *packet, int len)
+static bool net_lwip_dispatch_recovery_dhcp(struct netif *netif,
+					    const uchar *packet, int len)
 {
 	const struct eth_hdr *eth;
 	const struct ip_hdr *ip;
@@ -87,12 +89,12 @@ static bool net_lwip_dispatch_recovery_dhcp(const uchar *packet, int len)
 	const uchar *payload;
 	struct pbuf *pbuf;
 	ip_addr_t src_addr;
-	ip4_addr_t src_ip;
-	int ip_hlen, udp_len, payload_len, offset;
+	ip4_addr_t src_ip, dst_ip, netif_ip, netif_mask, subnet_bcast;
+	bool eth_for_us, ip_for_us;
+	int ip_hlen, ip_tot_len, udp_len, payload_len, offset;
 
-	if (!recovery_dhcp_hook ||
-	    len < (int)(SIZEOF_ETH_HDR + sizeof(struct ip_hdr) +
-			sizeof(struct udp_hdr)))
+	if (!recovery_dhcp_hook || !netif ||
+	    len < (int)(SIZEOF_ETH_HDR + IP_HLEN + sizeof(struct udp_hdr)))
 		return false;
 
 	eth = (const struct eth_hdr *)packet;
@@ -100,37 +102,68 @@ static bool net_lwip_dispatch_recovery_dhcp(const uchar *packet, int len)
 		return false;
 
 	ip = (const struct ip_hdr *)(packet + SIZEOF_ETH_HDR);
-	if (IPH_PROTO(ip) != IP_PROTO_UDP)
+	if (IPH_V(ip) != 4 || IPH_PROTO(ip) != IP_PROTO_UDP)
 		return false;
 
 	ip_hlen = IPH_HL_BYTES(ip);
-	offset = SIZEOF_ETH_HDR + ip_hlen;
-	if (len < offset + (int)sizeof(*udp))
+	if (ip_hlen < IP_HLEN)
 		return false;
 
+	if (IPH_OFFSET(ip) & PP_HTONS(IP_OFFMASK | IP_MF))
+		return false;
+
+	ip_tot_len = lwip_ntohs(IPH_LEN(ip));
+	if (ip_tot_len < ip_hlen + (int)sizeof(*udp) ||
+	    len < SIZEOF_ETH_HDR + ip_tot_len)
+		return false;
+
+	offset = SIZEOF_ETH_HDR + ip_hlen;
 	udp = (const struct udp_hdr *)(packet + offset);
 	if (lwip_ntohs(udp->src) != LWIP_IANA_PORT_DHCP_CLIENT ||
 	    lwip_ntohs(udp->dest) != LWIP_IANA_PORT_DHCP_SERVER)
 		return false;
 
+	/* Consume all client->server DHCP frames so malformed/foreign ones
+	 * never leak through to the LwIP UDP PCB.
+	 */
+	if (inet_chksum(ip, ip_hlen) != 0)
+		return true;
+
+	static const u8 bcast_mac[ETH_HWADDR_LEN] = {
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+	};
+	eth_for_us = !memcmp(eth->dest.addr, bcast_mac, ETH_HWADDR_LEN) ||
+		     !memcmp(eth->dest.addr, netif->hwaddr, ETH_HWADDR_LEN);
+	if (!eth_for_us)
+		return true;
+
+	IPADDR_WORDALIGNED_COPY_TO_IP4_ADDR_T(&dst_ip, &ip->dest);
+	ip4_addr_copy(netif_ip, *netif_ip4_addr(netif));
+	ip4_addr_copy(netif_mask, *netif_ip4_netmask(netif));
+	subnet_bcast.addr = (netif_ip.addr & netif_mask.addr) | ~netif_mask.addr;
+	ip_for_us = ip4_addr_eq(&dst_ip, IP4_ADDR_BROADCAST) ||
+		    ip4_addr_eq(&dst_ip, &netif_ip) ||
+		    (!ip4_addr_isany(&netif_mask) &&
+		     ip4_addr_eq(&dst_ip, &subnet_bcast));
+	if (!ip_for_us)
+		return true;
+
 	udp_len = lwip_ntohs(udp->len);
-	if (udp_len < (int)sizeof(*udp))
-		return false;
+	if (udp_len < (int)sizeof(*udp) || ip_hlen + udp_len > ip_tot_len)
+		return true;
 
 	payload_len = udp_len - sizeof(*udp);
-	if (len < offset + udp_len)
-		payload_len = len - offset - sizeof(*udp);
 	if (payload_len <= 0)
-		return false;
+		return true;
 
 	pbuf = pbuf_alloc(PBUF_TRANSPORT, payload_len, PBUF_RAM);
 	if (!pbuf)
-		return false;
+		return true;
 
 	payload = packet + offset + sizeof(*udp);
 	if (pbuf_take(pbuf, payload, payload_len) != ERR_OK) {
 		pbuf_free(pbuf);
-		return false;
+		return true;
 	}
 
 	IPADDR_WORDALIGNED_COPY_TO_IP4_ADDR_T(&src_ip, &ip->src);
@@ -140,7 +173,8 @@ static bool net_lwip_dispatch_recovery_dhcp(const uchar *packet, int len)
 	return true;
 }
 #else
-static bool net_lwip_dispatch_recovery_dhcp(const uchar *packet, int len)
+static bool net_lwip_dispatch_recovery_dhcp(struct netif *netif,
+					    const uchar *packet, int len)
 {
 	return false;
 }
@@ -465,7 +499,7 @@ int net_lwip_rx(struct udevice *udev, struct netif *netif)
 		flags = 0;
 
 		if (len > 0) {
-			if (net_lwip_dispatch_recovery_dhcp(packet, len)) {
+			if (net_lwip_dispatch_recovery_dhcp(netif, packet, len)) {
 				if (eth_get_ops(udev)->free_pkt)
 					eth_get_ops(udev)->free_pkt(udev, packet, len);
 				continue;

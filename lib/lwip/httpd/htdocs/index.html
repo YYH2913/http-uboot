@@ -554,13 +554,25 @@ function validateFile(){
   uploadButton.disabled=busy||!selectedFile||!!error;
 }
 
-function setBusy(value){
+function setBusy(value,keepMessage){
   busy=value;
   chooseButton.disabled=value;
   var buttons=document.querySelectorAll('.nav-button');
-	  for(var i=0;i<buttons.length;i++)buttons[i].disabled=value;
-	  layoutSelect.disabled=value;
-  validateFile();
+  for(var i=0;i<buttons.length;i++)buttons[i].disabled=value;
+  layoutSelect.disabled=value;
+  if(keepMessage){
+    uploadButton.disabled=busy||!selectedFile||!!fileError();
+  }else{
+    validateFile();
+  }
+}
+
+function clearActiveProgress(){
+  var names=['upload','erase','write'];
+  for(var i=0;i<names.length;i++){
+    var row=document.getElementById('row-'+names[i]);
+    if(row&&row.classList.contains('active'))row.classList.remove('active');
+  }
 }
 
 function setState(label,tone,message){
@@ -607,38 +619,61 @@ function startCountdown(seconds){
   tick(seconds);
 }
 
-async function pollStatus(epoch){
+var pollInFlight=false;
+
+function stopStatusPolling(){
+  if(pollTimer){
+    clearTimeout(pollTimer);
+    pollTimer=null;
+  }
+}
+
+function scheduleNextPoll(epoch,delayMs){
   if(epoch!==pollEpoch||pollOutcome!==0)return;
+  stopStatusPolling();
+  pollTimer=setTimeout(function(){pollStatus(epoch)},delayMs);
+}
+
+async function pollStatus(epoch){
+  if(epoch!==pollEpoch||pollOutcome!==0||pollInFlight)return;
+  pollInFlight=true;
+  var controller=typeof AbortController==='function'?new AbortController():null;
+  var timeout=controller?setTimeout(function(){controller.abort()},2500):null;
   try{
-    var response=await fetch('/status',{cache:'no-store'});
+    var opts={cache:'no-store'};
+    if(controller)opts.signal=controller.signal;
+    var response=await fetch('/status',opts);
+    if(!response.ok)return;
     var data=await response.json();
     if(epoch!==pollEpoch||pollOutcome!==0)return;
     if(data.in_progress){
       updateFlashProgress(data);
     }else if(data.ok){
       pollOutcome=1;
-      if(pollTimer)clearInterval(pollTimer);
-      pollTimer=null;
+      stopStatusPolling();
       setProgress('upload',100,'complete');
       setProgress('erase',100,'complete');
       setProgress('write',100,'complete');
       startCountdown(3);
     }else if(data.error){
       pollOutcome=-1;
-      if(pollTimer)clearInterval(pollTimer);
-      pollTimer=null;
+      stopStatusPolling();
+      clearActiveProgress();
       setState('Failed','error','Recovery failed. Check the serial console log.');
-      setBusy(false);
+      setBusy(false,true);
     }
-  }catch(error){}
+  }catch(error){}finally{
+    if(timeout)clearTimeout(timeout);
+    pollInFlight=false;
+    if(epoch===pollEpoch&&pollOutcome===0)scheduleNextPoll(epoch,500);
+  }
 }
 
 function startStatusPolling(epoch,label,message){
   if(epoch!==pollEpoch||pollOutcome!==0)return;
   setState(label,'working',message);
-  if(pollTimer)return;
-  pollTimer=setInterval(function(){pollStatus(epoch)},500);
-  setTimeout(function(){pollStatus(epoch)},100);
+  if(pollTimer||pollInFlight)return;
+  scheduleNextPoll(epoch,100);
 }
 
 async function upload(){
@@ -647,8 +682,7 @@ async function upload(){
   resetProgress();
   pollEpoch++;
   pollOutcome=0;
-  if(pollTimer)clearInterval(pollTimer);
-  pollTimer=null;
+  stopStatusPolling();
   setProgress('upload',0,'active');
   setState('Uploading','working','Uploading the image file.');
 
@@ -656,8 +690,9 @@ async function upload(){
   try{
     payload=await selectedFile.arrayBuffer();
   }catch(error){
+    clearActiveProgress();
     setState('Failed','error','Could not read the selected file.');
-    setBusy(false);
+    setBusy(false,true);
     return;
   }
 
@@ -673,9 +708,11 @@ async function upload(){
     setProgress('upload',100,'complete');
   });
   xhr.addEventListener('load',function(){
-    if(xhr.status<200||xhr.status>=300){
-      setState('Rejected','error','The server rejected this image. Check the file and try again.');
-      setBusy(false);
+    var accepted=xhr.status>=200&&xhr.status<300&&(xhr.responseText||'').trim()==='OK';
+    if(!accepted){
+      clearActiveProgress();
+      setState('Rejected','error','The server rejected this image. Check the file or active backup and try again.');
+      setBusy(false,true);
       return;
     }
     setProgress('upload',100,'complete');
@@ -687,8 +724,9 @@ async function upload(){
       startStatusPolling(pollEpoch,'Checking Status','Upload was sent, but confirmation was interrupted. Do not power off or retry.');
       return;
     }
+    clearActiveProgress();
     setState('Network Error','error','The upload connection failed before the image was sent. Reconnect and try again.');
-    setBusy(false);
+    setBusy(false,true);
   });
 	  var uploadUri='/upload/'+activeTarget;
 	  if(activeTarget==='firmware')uploadUri+='?layout='+encodeURIComponent(selectedLayout);
@@ -726,6 +764,17 @@ uploadButton.addEventListener('click',upload);
 	    if(data&&data.detected_layout){
 	      document.getElementById('detected-layout').textContent='UBI '+data.detected_layout;
 	    }
+  }catch(error){}
+  try{
+    var stResp=await fetch('/status',{cache:'no-store'});
+    var st=await stResp.json();
+    if(st&&st.in_progress){
+      setBusy(true);
+      pollEpoch++;
+      pollOutcome=0;
+      updateFlashProgress(st);
+      scheduleNextPoll(pollEpoch,500);
+    }
   }catch(error){}
 })();
 </script>

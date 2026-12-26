@@ -172,8 +172,55 @@ async function checkSources(){
     updateSource();
   }
 }
+var backupPollTimer=null;
+function stopBackupPoll(){
+  if(backupPollTimer){
+    clearTimeout(backupPollTimer);
+    backupPollTimer=null;
+  }
+}
+function pollBackupCompletion(sawActive,idlePolls){
+  stopBackupPoll();
+  backupPollTimer=setTimeout(async function(){
+    backupPollTimer=null;
+    if(!deviceBusy)return;
+    if(checking){
+      pollBackupCompletion(sawActive,idlePolls);
+      return;
+    }
+    var controller=typeof AbortController==='function'?new AbortController():null;
+    var timeout=controller?setTimeout(function(){controller.abort();},5000):null;
+    try{
+      var opts={cache:'no-store'};
+      if(controller)opts.signal=controller.signal;
+      var response=await fetch('/backup/info',opts);
+      if(response.ok){
+        var data=await response.json();
+        if(data&&(data.active||data.busy)){
+          status(data.active?'Backup in progress. Check browser downloads.':'Recovery is busy.','working');
+          pollBackupCompletion(sawActive||!!data.active,0);
+          return;
+        }
+        if(sawActive||idlePolls>=2){
+          deviceBusy=false;
+          status('Ready. Check browser downloads for the saved file.','idle');
+          updateSource();
+          return;
+        }
+        pollBackupCompletion(false,idlePolls+1);
+        return;
+      }
+    }catch(error){}finally{
+      if(timeout)clearTimeout(timeout);
+    }
+    pollBackupCompletion(sawActive,idlePolls);
+  },1000);
+}
 target.addEventListener('change',updateSource);
-refresh.addEventListener('click',checkSources);
+refresh.addEventListener('click',function(){
+  stopBackupPoll();
+  checkSources();
+});
 download.addEventListener('click',async function(){
   if(download.disabled)return;
   if(!await checkSources())return;
@@ -184,6 +231,7 @@ download.addEventListener('click',async function(){
   status('Download started. Check browser downloads.','working');
   // Native download streams to disk; never buffer a 512 MiB image in a Blob.
   window.location.href=source.url;
+  pollBackupCompletion(false,0);
 });
 checkSources();
 fetch('/about',{cache:'no-store'}).then(function(response){return response.json();}).then(function(data){
