@@ -176,9 +176,9 @@
 #define PCS_HSGMII_RATE_ADAPT_TX_EN BIT(0)
 #define PCS_HSGMII_RATE_ADAPT_CTRL_11 0x002c
 #define PCS_HSGMII_FORCE_RATE_MODE_EN BIT(8)
-#define PCS_HSGMII_FORCE_RATE_MODE GENMASK(7, 4)
+#define PCS_HSGMII_FORCE_RATE_MODE GENMASK(15, 12)
 #define PCS_HSGMII_FORCE_RATE_MODE_10000 \
-	FIELD_PREP(PCS_HSGMII_FORCE_RATE_MODE, 0x8)
+	FIELD_PREP(PCS_HSGMII_FORCE_RATE_MODE, 0x0)
 #define PCS_HSGMII_FORCE_RATE_MODE_5000 \
 	FIELD_PREP(PCS_HSGMII_FORCE_RATE_MODE, 0x1)
 #define PCS_HSGMII_FORCE_RATE_MODE_2500 \
@@ -259,6 +259,7 @@
 #define AIROHA_RECOVERY_LAN_UP_SETTLE_MS 700
 #define AIROHA_RECOVERY_SWITCH_DOWN_SETTLE_MS 50
 #define AIROHA_RECOVERY_FDB_MOVE_FLUSH_MS 500
+#define AIROHA_RECOVERY_LINK_POLL_MS 500
 #define AIROHA_RECOVERY_MDIO_RETRIES 3
 #define AIROHA_RECOVERY_MDIO_RETRY_US 1000
 #define AIROHA_RECOVERY_QDMA_STOP_TIMEOUT_US 50000
@@ -677,6 +678,10 @@ struct airoha_eth {
 	u8 last_rx_fport;
 	bool gdm4_pcs_ready;
 	bool gdm4_link_up;
+	bool gdm4_phy_link_up;
+	u16 gdm4_synced_speed;
+	ulong last_link_poll_ms;
+	u32 sw_port_pmcr[2];
 	bool rtl8261_init_done;
 	bool rtl8261_phy5_pnswap_tx;
 	bool rtl8261_phy5_pnswap_rx;
@@ -903,7 +908,9 @@ static u32 airoha_rmw(void __iomem *base, u32 offset, u32 mask, u32 val)
 static void airoha_eth_gdm4_set_speed_mode(struct airoha_eth *eth, u32 mode,
 					   u32 rate_adapt);
 static void airoha_eth_gdm4_set_frag_size(struct airoha_eth *eth, u16 speed);
+static int airoha_eth_gdm4_apply_rate_adapt(struct airoha_eth *eth, u16 speed);
 static void airoha_eth_gdm4_select_speed_mode(struct airoha_eth *eth);
+static void airoha_switch_sync_user_ports(struct airoha_eth *eth);
 static void airoha_eth_gdm4_sync_rtl8261(struct airoha_eth *eth);
 static void airoha_eth_gdm4_cdr_reset(struct airoha_eth *eth);
 static void airoha_eth_gdm4_phya_init(struct airoha_eth *eth);
@@ -1116,6 +1123,9 @@ static void airoha_eth_gdm4_link_up_config(struct airoha_eth *eth)
 		   PCS_XFI_RXMPI_STOP | PCS_XFI_RXMBI_STOP |
 			   PCS_XFI_TXMPI_STOP | PCS_XFI_TXMBI_STOP,
 		   0);
+
+	for (int i = 0; i < 50 && !airoha_gdm4_pcs_link_up(eth); i++)
+		mdelay(1);
 }
 
 static void airoha_eth_gdm4_cdr_reset(struct airoha_eth *eth)
@@ -1505,6 +1515,23 @@ static u32 airoha_switch_recovery_pmcr(bool enable)
 	       SWITCH_FORCE_SPD_1000 | SWITCH_FORCE_DPX | SWITCH_FORCE_LNK;
 }
 
+static u32 airoha_switch_user_pmcr(bool link_up, u32 force_spd, bool full_dpx)
+{
+	u32 val = SWITCH_IPG_CFG_SHORT | SWITCH_MAC_MODE | SWITCH_FORCE_MODE |
+		  SWITCH_BKOFF_EN | SWITCH_BKPR_EN;
+
+	if (!link_up)
+		return val;
+
+	val |= SWITCH_MAC_TX_EN | SWITCH_MAC_RX_EN | SWITCH_FORCE_LNK |
+	       force_spd;
+	if (full_dpx)
+		val |= SWITCH_FORCE_DPX | SWITCH_FORCE_RX_FC |
+		       SWITCH_FORCE_TX_FC;
+
+	return val;
+}
+
 static void airoha_switch_recovery_program_ports(struct airoha_eth *eth,
 						 bool enable)
 {
@@ -1517,10 +1544,18 @@ static void airoha_switch_recovery_program_ports(struct airoha_eth *eth,
 
 	airoha_switch_wr(eth, SWITCH_PMCR(AIROHA_RECOVERY_SWITCH_CPU_PORT),
 			 airoha_switch_recovery_pmcr(enable));
-	airoha_switch_wr(eth, SWITCH_PMCR(1),
-			 airoha_switch_recovery_pmcr(enable));
-	airoha_switch_wr(eth, SWITCH_PMCR(2),
-			 airoha_switch_recovery_pmcr(enable));
+	if (enable) {
+		eth->sw_port_pmcr[0] = 0;
+		eth->sw_port_pmcr[1] = 0;
+		airoha_switch_sync_user_ports(eth);
+	} else {
+		u32 down_pmcr = airoha_switch_recovery_pmcr(false);
+
+		airoha_switch_wr(eth, SWITCH_PMCR(1), down_pmcr);
+		airoha_switch_wr(eth, SWITCH_PMCR(2), down_pmcr);
+		eth->sw_port_pmcr[0] = down_pmcr;
+		eth->sw_port_pmcr[1] = down_pmcr;
+	}
 
 	for (port = 0; port <= AIROHA_RECOVERY_SWITCH_CPU_PORT; port++) {
 		u32 matrix = 0;
@@ -2405,20 +2440,59 @@ static void airoha_eth_gdm4_set_frag_size(struct airoha_eth *eth, u16 speed)
 		      FIELD_PREP(GDMA4_SGMII0_RX_FRAG_SIZE, frag_size_rx));
 }
 
+static int airoha_eth_gdm4_apply_rate_adapt(struct airoha_eth *eth, u16 speed)
+{
+	u32 rate_adapt;
+	u32 ctrl0 = PCS_HSGMII_RATE_ADAPT_RX_EN | PCS_HSGMII_RATE_ADAPT_TX_EN;
+
+	if (!eth->eth_pcs_hsgmii_rate_adp)
+		return -ENODEV;
+
+	switch (speed & RTL8261_PHY_SPEED_MASK) {
+	case RTL8261_PHY_SPEED_10000M:
+		rate_adapt = PCS_HSGMII_FORCE_RATE_MODE_10000;
+		ctrl0 |= PCS_HSGMII_RATE_ADAPT_RX_BYPASS |
+			 PCS_HSGMII_RATE_ADAPT_TX_BYPASS;
+		break;
+	case RTL8261_PHY_SPEED_5000M:
+		rate_adapt = PCS_HSGMII_FORCE_RATE_MODE_5000;
+		break;
+	case RTL8261_PHY_SPEED_2500M:
+		rate_adapt = PCS_HSGMII_FORCE_RATE_MODE_2500;
+		break;
+	case RTL8261_PHY_SPEED_1000M:
+		rate_adapt = PCS_HSGMII_FORCE_RATE_MODE_1000;
+		break;
+	case RTL8261_PHY_SPEED_100M:
+		rate_adapt = PCS_HSGMII_FORCE_RATE_MODE_100;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	airoha_rmw(eth->eth_pcs_hsgmii_rate_adp, PCS_HSGMII_RATE_ADAPT_CTRL_0,
+		   PCS_HSGMII_RATE_ADAPT_RX_BYPASS |
+			   PCS_HSGMII_RATE_ADAPT_TX_BYPASS |
+			   PCS_HSGMII_RATE_ADAPT_RX_EN |
+			   PCS_HSGMII_RATE_ADAPT_TX_EN,
+		   ctrl0);
+	airoha_rmw(eth->eth_pcs_hsgmii_rate_adp, PCS_HSGMII_RATE_ADAPT_CTRL_11,
+		   PCS_HSGMII_FORCE_RATE_MODE_EN | PCS_HSGMII_FORCE_RATE_MODE,
+		   PCS_HSGMII_FORCE_RATE_MODE_EN | rate_adapt);
+
+	return 0;
+}
+
 static void airoha_eth_gdm4_select_speed_mode(struct airoha_eth *eth)
 {
 	/*
 	 * XR1710G uses RTL8261 host-side USXGMII with in-band autonegotiation.
-	 * The Linux PCS driver does not program forced USXGMII mode/rate bits
-	 * when PHYLINK_PCS_NEG_INBAND_ENABLED is used. Keep the serial lane in
-	 * plain USXGMII with AN enabled and clear any forced-rate override
-	 * instead of rewriting the mode field from the negotiated copper speed.
+	 * Keep PCS_USXGMII_PCS_AN_CONTROL_7 in in-band mode while letting
+	 * airoha_eth_gdm4_apply_rate_adapt() program RATE_ADAPT_CTRL_0/11 for
+	 * the negotiated copper speed.
 	 */
 	airoha_rmw(eth->eth_pcs_usxgmii, PCS_USXGMII_PCS_AN_CONTROL_7,
 		   PCS_USXGMII_RATE_UPDATE_MODE | PCS_USXGMII_MODE,
-		   0);
-	airoha_rmw(eth->eth_pcs_hsgmii_rate_adp, PCS_HSGMII_RATE_ADAPT_CTRL_11,
-		   PCS_HSGMII_FORCE_RATE_MODE_EN | PCS_HSGMII_FORCE_RATE_MODE,
 		   0);
 }
 
@@ -2497,11 +2571,11 @@ static int airoha_rtl8261_sds_get(struct airoha_eth *eth, int phy_addr,
 	if (ret)
 		return ret;
 
-	ret = airoha_rtl8261_top_get(eth, phy_addr, 40, 18, val);
+	ret = airoha_rtl8261_sds_wait_ready(eth, phy_addr);
 	if (ret)
 		return ret;
 
-	return airoha_rtl8261_sds_wait_ready(eth, phy_addr);
+	return airoha_rtl8261_top_get(eth, phy_addr, 40, 18, val);
 }
 
 static int airoha_rtl8261_sds_write(struct airoha_eth *eth, int phy_addr,
@@ -2766,6 +2840,8 @@ static int airoha_rtl8261_link_state_get(struct airoha_eth *eth, int phy_addr,
 		*rate_adapt = PCS_HSGMII_FORCE_RATE_MODE_10000;
 
 	switch (speed & RTL8261_PHY_SPEED_MASK) {
+	case RTL8261_PHY_SPEED_10000M:
+		break;
 	case RTL8261_PHY_SPEED_5000M:
 		if (mode)
 			*mode = PCS_USXGMII_MODE_5000;
@@ -2791,6 +2867,8 @@ static int airoha_rtl8261_link_state_get(struct airoha_eth *eth, int phy_addr,
 			*rate_adapt = PCS_HSGMII_FORCE_RATE_MODE_100;
 		break;
 	default:
+		if (link_up)
+			*link_up = false;
 		break;
 	}
 
@@ -2965,6 +3043,7 @@ static int airoha_rtl8261_restart_aneg(struct airoha_eth *eth, int phy_addr)
 static void airoha_eth_gdm4_sync_rtl8261(struct airoha_eth *eth)
 {
 	u16 speed = RTL8261_PHY_SPEED_10000M;
+	bool link_up = false;
 	int ret;
 
 	if (!eth->rtl8261_init_done || !eth->mdio_dev)
@@ -2980,12 +3059,15 @@ static void airoha_eth_gdm4_sync_rtl8261(struct airoha_eth *eth)
 		printf("rtl8261: phy%d board cfg failed: %d\n",
 		       RTL8261_PHY5_ADDR, ret);
 
-	ret = airoha_rtl8261_link_state_get(eth, RTL8261_PHY5_ADDR, NULL, NULL,
-					    &speed, NULL, NULL);
-	if (!ret)
-		airoha_eth_gdm4_set_frag_size(eth, speed);
-
 	airoha_eth_gdm4_select_speed_mode(eth);
+
+	ret = airoha_rtl8261_link_state_get(eth, RTL8261_PHY5_ADDR, &link_up,
+					    NULL, &speed, NULL, NULL);
+	if (!ret && link_up) {
+		airoha_eth_gdm4_set_frag_size(eth, speed);
+		if (!airoha_eth_gdm4_apply_rate_adapt(eth, speed))
+			eth->gdm4_synced_speed = speed & RTL8261_PHY_SPEED_MASK;
+	}
 }
 
 static void airoha_eth_gdm4_apply_runtime_phy_cfg(struct airoha_eth *eth)
@@ -3648,7 +3730,7 @@ static int airoha_rtl8261_full_patch_one(struct airoha_eth *eth, int phy_addr)
 	if ((chip_id < 0 ||
 	     (chip_id & RTL8261BE_CHIP_ID_MASK) != RTL8261BE_CHIP_ID) &&
 	    phy_id2 != RTL8261_PHY_ID2_EXPECT) {
-		return 0;
+		return -ENODEV;
 	}
 
 	ret = airoha_mdio_c45_write(eth, phy_addr, RTL8261_MMD_VEND1,
@@ -3788,19 +3870,18 @@ static void airoha_rtl8261_minimal_init(struct airoha_eth *eth)
 
 	ret = airoha_rtl8261_full_patch_one(eth, RTL8261_PHY5_ADDR);
 	if (ret) {
-		printf("rtl8261: phy%d patch failed: %d\n", RTL8261_PHY5_ADDR,
-		       ret);
-		return;
-	}
-
-	ret = airoha_rtl8261_full_patch_one(eth, RTL8261_PHY8_ADDR);
-	if (ret) {
-		printf("rtl8261: phy%d patch failed: %d\n", RTL8261_PHY8_ADDR,
-		       ret);
+		if (ret != -ENODEV)
+			printf("rtl8261: phy%d patch failed: %d\n",
+			       RTL8261_PHY5_ADDR, ret);
 		return;
 	}
 
 	eth->rtl8261_init_done = true;
+
+	ret = airoha_rtl8261_full_patch_one(eth, RTL8261_PHY8_ADDR);
+	if (ret && ret != -ENODEV)
+		printf("rtl8261: phy%d patch failed: %d\n", RTL8261_PHY8_ADDR,
+		       ret);
 }
 
 static bool airoha_rtl8261_read_polarity(ofnode node, const char *property,
@@ -3985,6 +4066,12 @@ static int airoha_eth_gdm4_rxlock_workaround(struct airoha_eth *eth)
 	return -EINVAL;
 }
 
+static bool airoha_gdm4_pcs_ready_now(struct airoha_eth *eth)
+{
+	return (airoha_gdm4_pcs_link_up(eth) || airoha_usxgmii_link_up(eth)) &&
+	       airoha_eth_gdm4_have_rx_signal(eth);
+}
+
 static int airoha_forced_tx_fport(struct airoha_eth *eth)
 {
 	const char *port;
@@ -4007,7 +4094,6 @@ static int airoha_forced_tx_fport(struct airoha_eth *eth)
 
 	if (!strcmp(port, "4") || !strcmp(port, "10g") ||
 	    !strcmp(port, "lan1")) {
-		airoha_eth_gdm4_apply_runtime_phy_cfg(eth);
 		need_gdm4_bringup = eth->last_tx_fport != 4;
 
 		/*
@@ -4017,8 +4103,8 @@ static int airoha_forced_tx_fport(struct airoha_eth *eth)
 		 * Only run the heavy bring-up path when link is not already up.
 		 */
 		if (need_gdm4_bringup || !eth->gdm4_link_up ||
-		    !airoha_usxgmii_link_up(eth) ||
-		    !airoha_eth_gdm4_have_rx_signal(eth)) {
+		    !airoha_gdm4_pcs_ready_now(eth)) {
+			airoha_eth_gdm4_apply_runtime_phy_cfg(eth);
 			airoha_eth_gdm4_sync_rtl8261(eth);
 			airoha_eth_gdm4_restart_an(eth);
 			airoha_eth_gdm4_rxlock_workaround(eth);
@@ -4055,17 +4141,134 @@ static bool airoha_recovery_gdm4_candidate(struct airoha_eth *eth)
 	       airoha_mdio_link_up(eth, 5);
 }
 
+static void airoha_switch_sync_user_ports(struct airoha_eth *eth)
+{
+	static const struct {
+		int port;
+		int phy;
+	} ports[] = {
+		{ 1, 9 },
+		{ 2, 10 },
+	};
+	int i;
+
+	if (!eth->switch_regs)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(ports); i++) {
+		int phy = ports[i].phy;
+		int bmsr, bmcr;
+		u32 spd = SWITCH_FORCE_SPD_1000;
+		bool full_dpx = true;
+		bool link_up = false;
+		u32 pmcr;
+
+		bmsr = airoha_mdio_read_lstatus(eth, phy, MDIO_DEVAD_NONE,
+						MII_BMSR);
+		if (bmsr >= 0 && (bmsr & BMSR_LSTATUS)) {
+			link_up = true;
+			bmcr = airoha_mdio_c22_read(eth, phy, MII_BMCR);
+			if (bmcr >= 0 && !(bmcr & BMCR_ANENABLE)) {
+				if (bmcr & BMCR_SPEED1000)
+					spd = SWITCH_FORCE_SPD_1000;
+				else if (bmcr & BMCR_SPEED100)
+					spd = SWITCH_FORCE_SPD_100;
+				else
+					spd = SWITCH_FORCE_SPD_10;
+				full_dpx = !!(bmcr & BMCR_FULLDPLX);
+			} else {
+				int stat1000 = airoha_mdio_c22_read(eth, phy,
+								    MII_STAT1000);
+				int ctrl1000 = airoha_mdio_c22_read(eth, phy,
+								    MII_CTRL1000);
+				int adv = airoha_mdio_c22_read(eth, phy,
+							       MII_ADVERTISE);
+				int lpa = airoha_mdio_c22_read(eth, phy,
+							       MII_LPA);
+				int common1000 = (stat1000 >= 0 && ctrl1000 >= 0) ?
+					(stat1000 & (ctrl1000 << 2)) : 0;
+				int common = (adv >= 0 && lpa >= 0) ? (adv & lpa) : 0;
+
+				if (common1000 & PHY_1000BTSR_1000FD) {
+					spd = SWITCH_FORCE_SPD_1000;
+					full_dpx = true;
+				} else if (common1000 & PHY_1000BTSR_1000HD) {
+					spd = SWITCH_FORCE_SPD_1000;
+					full_dpx = false;
+				} else if (common & LPA_100FULL) {
+					spd = SWITCH_FORCE_SPD_100;
+					full_dpx = true;
+				} else if (common & LPA_100HALF) {
+					spd = SWITCH_FORCE_SPD_100;
+					full_dpx = false;
+				} else if (common & LPA_10FULL) {
+					spd = SWITCH_FORCE_SPD_10;
+					full_dpx = true;
+				} else if (common & LPA_10HALF) {
+					spd = SWITCH_FORCE_SPD_10;
+					full_dpx = false;
+				}
+			}
+		}
+
+		pmcr = airoha_switch_user_pmcr(link_up, spd, full_dpx);
+		if (eth->sw_port_pmcr[i] != pmcr) {
+			airoha_switch_wr(eth, SWITCH_PMCR(ports[i].port), pmcr);
+			eth->sw_port_pmcr[i] = pmcr;
+		}
+	}
+}
+
 static void airoha_gdm4_ensure_ready(struct airoha_eth *eth)
 {
-	airoha_eth_gdm4_apply_runtime_phy_cfg(eth);
-
-	if (!eth->gdm4_link_up || !airoha_usxgmii_link_up(eth) ||
-	    !airoha_eth_gdm4_have_rx_signal(eth)) {
+	if (!eth->gdm4_link_up || !airoha_gdm4_pcs_ready_now(eth)) {
+		airoha_eth_gdm4_apply_runtime_phy_cfg(eth);
 		airoha_eth_gdm4_sync_rtl8261(eth);
 		airoha_eth_gdm4_restart_an(eth);
 		airoha_eth_gdm4_rxlock_workaround(eth);
 		airoha_eth_gdm4_link_up_config(eth);
 		eth->gdm4_link_up = true;
+	}
+}
+
+static void airoha_recovery_service_links(struct airoha_eth *eth)
+{
+	ulong now = get_timer(0);
+	bool phy_up = false;
+	u16 speed = 0;
+
+	if (eth->last_link_poll_ms &&
+	    now - eth->last_link_poll_ms < AIROHA_RECOVERY_LINK_POLL_MS)
+		return;
+	eth->last_link_poll_ms = now;
+
+	airoha_switch_sync_user_ports(eth);
+
+	if (!airoha_recovery_accept_gdm4_rx() || !eth->rtl8261_init_done ||
+	    !eth->mdio_dev)
+		return;
+
+	if (airoha_rtl8261_link_state_get(eth, RTL8261_PHY5_ADDR, &phy_up,
+					  NULL, &speed, NULL, NULL))
+		return;
+
+	speed &= RTL8261_PHY_SPEED_MASK;
+	if (!phy_up) {
+		eth->gdm4_phy_link_up = false;
+		eth->gdm4_link_up = false;
+		eth->gdm4_synced_speed = 0;
+		return;
+	}
+
+	if (!eth->gdm4_phy_link_up || eth->gdm4_synced_speed != speed) {
+		eth->gdm4_phy_link_up = true;
+		eth->gdm4_link_up = false;
+	}
+
+	if (!eth->gdm4_link_up || eth->gdm4_synced_speed != speed ||
+	    !airoha_gdm4_pcs_ready_now(eth)) {
+		airoha_gdm4_ensure_ready(eth);
+		airoha_gdm4_update_cpu_path(eth);
 	}
 }
 
@@ -4927,6 +5130,11 @@ static void airoha_recovery_runtime_reset(struct airoha_eth *eth)
 	eth->last_tx_fport = 0;
 	eth->last_rx_fport = 0;
 	eth->gdm4_link_up = false;
+	eth->gdm4_phy_link_up = false;
+	eth->gdm4_synced_speed = 0;
+	eth->last_link_poll_ms = 0;
+	eth->sw_port_pmcr[0] = 0;
+	eth->sw_port_pmcr[1] = 0;
 	eth->last_rx_valid = false;
 	eth->last_rx_qdma = 0;
 	eth->last_rx_sport = 0;
@@ -5091,6 +5299,7 @@ static int airoha_hw_init(struct udevice *dev, struct airoha_eth *eth)
 static void airoha_switch_recovery_runtime_init(struct airoha_eth *eth)
 {
 	u32 cpu_port_mask = BIT(AIROHA_RECOVERY_SWITCH_CPU_PORT);
+	u32 flood_mask = cpu_port_mask | BIT(1) | BIT(2);
 
 	if (!eth->switch_regs)
 		return;
@@ -5101,9 +5310,9 @@ static void airoha_switch_recovery_runtime_init(struct airoha_eth *eth)
 	 * re-enterable after eth_halt()/eth_init().
 	 */
 	airoha_switch_wr(eth, SWITCH_MFC,
-			 FIELD_PREP(SWITCH_BC_FFP, cpu_port_mask) |
-				 FIELD_PREP(SWITCH_UNM_FFP, cpu_port_mask) |
-				 FIELD_PREP(SWITCH_UNU_FFP, cpu_port_mask));
+			 FIELD_PREP(SWITCH_BC_FFP, flood_mask) |
+				 FIELD_PREP(SWITCH_UNM_FFP, flood_mask) |
+				 FIELD_PREP(SWITCH_UNU_FFP, flood_mask));
 	airoha_switch_rmw(eth, SWITCH_CFC, SWITCH_CPU_PMAP,
 			  FIELD_PREP(SWITCH_CPU_PMAP, cpu_port_mask));
 	airoha_switch_rmw(eth, SWITCH_AGC, 0, SWITCH_LOCAL_EN);
@@ -5498,8 +5707,10 @@ static int airoha_eth_send(struct udevice *dev, void *packet, int length)
 		 * the GDM4/USXGMII link status can lag behind usable RX.
 		 */
 		send_lan = true;
-		send_10g = airoha_recovery_accept_gdm4_rx();
-		if (send_10g && airoha_recovery_gdm4_candidate(eth))
+		send_10g = airoha_recovery_accept_gdm4_rx() &&
+			   (eth->gdm4_link_up || eth->gdm4_phy_link_up ||
+			    airoha_recovery_gdm4_candidate(eth));
+		if (send_10g && !eth->gdm4_link_up)
 			airoha_gdm4_ensure_ready(eth);
 
 		if (send_lan) {
@@ -5573,7 +5784,6 @@ static int airoha_eth_recv_qdma(struct airoha_eth *eth, struct airoha_qdma *qdma
 	u16 ppe_entry, length;
 	uchar *packet;
 	int qid;
-	int n;
 
 	qid = 0;
 	q = &qdma->q_rx[qid];
@@ -5582,24 +5792,8 @@ static int airoha_eth_recv_qdma(struct airoha_eth *eth, struct airoha_qdma *qdma
 	dma_unmap_unaligned(virt_to_phys(desc), sizeof(*desc), DMA_FROM_DEVICE);
 
 	desc_ctrl = le32_to_cpu(desc->ctrl);
-	if (!(desc_ctrl & QDMA_DESC_DONE_MASK)) {
-		for (n = 1; n < q->ndesc; n++) {
-			u16 idx = (q->head + n) % q->ndesc;
-
-			desc = &q->desc[idx];
-			dma_unmap_unaligned(virt_to_phys(desc), sizeof(*desc),
-					    DMA_FROM_DEVICE);
-			desc_ctrl = le32_to_cpu(desc->ctrl);
-			if (!(desc_ctrl & QDMA_DESC_DONE_MASK))
-				continue;
-
-			q->head = idx;
-			break;
-		}
-
-		if (n == q->ndesc)
-			return -EAGAIN;
-	}
+	if (!(desc_ctrl & QDMA_DESC_DONE_MASK))
+		return -EAGAIN;
 
 	dma_addr = le32_to_cpu(desc->addr);
 	if (dma_addr)
@@ -5662,6 +5856,8 @@ static int airoha_eth_recv(struct udevice *dev, int flags, uchar **packetp)
 	struct airoha_eth *eth = dev_get_priv(dev);
 	struct airoha_qdma *active = airoha_active_qdma(eth);
 	int i, ret;
+
+	airoha_recovery_service_links(eth);
 
 	for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
 		struct airoha_qdma *qdma = i ? &eth->qdma[active == &eth->qdma[0]] :
